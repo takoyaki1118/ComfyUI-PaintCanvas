@@ -2,6 +2,8 @@
 //
 // Adds a paint canvas UI to the PaintCanvas node:
 //   - brush / eraser / line / fill painting on a dedicated paint layer
+//   - importing an externally drawn picture INTO the paint layer
+//     (unlike the underlay, it is output)
 //   - an underlay (reference) image that can be placed, moved and
 //     scaled, but is never part of the output
 //   - a rectangular selection defining the output region
@@ -194,6 +196,28 @@ class PaintCanvasUI {
         row2.append(bgLabel, bgTLabel);
         root.appendChild(row2);
 
+        // row 2b: import a picture into the paint layer (output),
+        // as opposed to the underlay above (never output)
+        const row2b = el("div", "pc-row");
+        row2b.appendChild(el("span", null, "描画:"));
+        this.importPaintBtn = el("button", "pc-btn", "絵を読み込む");
+        this.importPaintBtn.title =
+            "外部で描いた絵を描画レイヤーとして読み込む。" +
+            "キャンバスが絵の大きさになり、そのまま出力できる" +
+            "（Alt+ドラッグ＆ドロップでも可、元に戻すで復帰）";
+        this.pastePaintBtn = el("button", "pc-btn", "貼り付け");
+        this.pastePaintBtn.title =
+            "絵を今のキャンバスにフィットさせて描画レイヤーへ貼る" +
+            "（キャンバスの大きさは変わらない。Ctrl+Vでも可）";
+        this.paintFileInput = el("input");
+        this.paintFileInput.type = "file";
+        this.paintFileInput.accept = "image/*";
+        this.paintFileInput.style.display = "none";
+        row2b.append(this.importPaintBtn, this.pastePaintBtn,
+            this.paintFileInput,
+            el("span", null, "※下絵と違い出力されます"));
+        root.appendChild(row2b);
+
         // row 3: canvas size / selection / history
         const row3 = el("div", "pc-row");
         row3.appendChild(el("span", null, "キャンバス:"));
@@ -250,6 +274,28 @@ class PaintCanvasUI {
             const f = this.fileInput.files?.[0];
             if (f) this.loadUnderlayFile(f);
             this.fileInput.value = "";
+        });
+        this.importPaintBtn.addEventListener("click", () => {
+            this.paintImportMode = "canvas";
+            this.paintFileInput.click();
+        });
+        this.pastePaintBtn.addEventListener("click", () => {
+            this.paintImportMode = "paste";
+            this.paintFileInput.click();
+        });
+        this.paintFileInput.addEventListener("change", () => {
+            const f = this.paintFileInput.files?.[0];
+            if (f) this.loadPaintImageFile(f, this.paintImportMode || "canvas");
+            this.paintFileInput.value = "";
+        });
+        this.root.addEventListener("paste", (e) => {
+            const f = [...(e.clipboardData?.files || [])]
+                .find((file) => file.type.startsWith("image/"));
+            if (f) {
+                e.preventDefault();
+                e.stopPropagation();
+                this.loadPaintImageFile(f, "paste");
+            }
         });
         this.underlayOpacity.addEventListener("input", () => {
             if (this.underlay) {
@@ -319,7 +365,12 @@ class PaintCanvasUI {
         c.addEventListener("drop", (e) => {
             e.preventDefault();
             const f = e.dataTransfer?.files?.[0];
-            if (f && f.type.startsWith("image/")) this.loadUnderlayFile(f);
+            if (f && f.type.startsWith("image/")) {
+                // plain drop = underlay (not output);
+                // Alt+drop = import into the paint layer (output)
+                if (e.altKey) this.loadPaintImageFile(f, "canvas");
+                else this.loadUnderlayFile(f);
+            }
         });
         this.root.addEventListener("keydown", (e) => this.onKeyDown(e));
 
@@ -726,6 +777,60 @@ class PaintCanvasUI {
             });
         };
         reader.readAsDataURL(file);
+    }
+
+    loadPaintImageFile(file, mode = "canvas") {
+        // Load an externally drawn picture into the PAINT layer.
+        // Unlike the underlay this becomes part of the output and can
+        // be painted over / erased like anything drawn here.
+        //   mode "canvas": the canvas becomes the picture (size =
+        //                  picture size, selection = whole canvas)
+        //   mode "paste":  fit the picture into the current canvas
+        //                  and composite it over the paint layer
+        return new Promise((resolve) => {
+            const url = URL.createObjectURL(file);
+            const img = new Image();
+            img.onload = () => {
+                URL.revokeObjectURL(url);
+                this.applyPaintImage(img, mode);
+                resolve(true);
+            };
+            img.onerror = () => {
+                URL.revokeObjectURL(url);
+                this.status.textContent =
+                    `絵を読み込めませんでした: ${file.name || ""}`;
+                resolve(false);
+            };
+            img.src = url;
+        });
+    }
+
+    applyPaintImage(img, mode) {
+        this.pushUndo();
+        if (mode === "paste") {
+            const scale = Math.min(this.canvasW / img.naturalWidth,
+                this.canvasH / img.naturalHeight);
+            const dw = Math.round(img.naturalWidth * scale);
+            const dh = Math.round(img.naturalHeight * scale);
+            const dx = Math.round((this.canvasW - dw) / 2);
+            const dy = Math.round((this.canvasH - dh) / 2);
+            this.paintCtx.drawImage(img, dx, dy, dw, dh);
+            this.paintChanged();
+            return;
+        }
+        const scale = Math.min(1, 8192 / img.naturalWidth,
+            8192 / img.naturalHeight);
+        const w = clamp(Math.round(img.naturalWidth * scale), 16, 8192);
+        const h = clamp(Math.round(img.naturalHeight * scale), 16, 8192);
+        this.canvasW = w;
+        this.canvasH = h;
+        this.paintCanvas.width = w;
+        this.paintCanvas.height = h;
+        this.paintCtx.clearRect(0, 0, w, h);
+        this.paintCtx.drawImage(img, 0, 0, w, h);
+        this.selection = { x: 0, y: 0, w, h };
+        this.paintChanged();
+        this.refitNodeHeight();
     }
 
     onExecuted(message) {
