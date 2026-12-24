@@ -7,6 +7,10 @@
 //   - an underlay (reference) image that can be placed, moved and
 //     scaled, but is never part of the output
 //   - a rectangular selection defining the output region
+//   - a checkpoint pause for two-stage generation: with a stage-1
+//     image connected to the `image` input, execution stops at this
+//     node, the image lands in the paint layer for editing, and the
+//     next queue sends the edited layer into stage 2
 //
 // Everything (canvas size, selection, paint layer PNG, underlay
 // source + transform) is serialized into the node's hidden `state`
@@ -57,6 +61,9 @@ function injectStyle() {
   border:1px solid #444; border-radius:4px; overflow:hidden; }
 .pc-canvas { display:block; touch-action:none; cursor:crosshair; outline:none; }
 .pc-status { color:#9ab; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.pc-banner { display:none; background:#5a3d12; color:#ffd9a0;
+  border:1px solid #a8732a; border-radius:4px; padding:3px 8px; }
+.pc-banner.pc-show { display:block; }
 `;
     document.head.appendChild(style);
 }
@@ -78,6 +85,8 @@ class PaintCanvasUI {
         this.canvasH = DEFAULT_H;
         this.selection = { x: 0, y: 0, w: DEFAULT_W, h: DEFAULT_H };
         this.bg = "#ffffff";           // or "transparent"
+        this.pauseMode = "pause";      // off | pause | resume
+        this.paused = false;           // stopped here, awaiting edit
         this.paintDataUrl = null;
         this.underlay = null;          // {img, source, x,y,w,h,opacity,visible}
 
@@ -115,6 +124,33 @@ class PaintCanvasUI {
         root.addEventListener("pointerdown", stop);
         root.addEventListener("mousedown", stop);
         root.addEventListener("contextmenu", (e) => e.preventDefault());
+
+        // row 0: checkpoint pause (two-stage generation)
+        const row0 = el("div", "pc-row");
+        row0.appendChild(el("span", null, "一時停止:"));
+        this.pauseBtns = {};
+        for (const [mode, label, title] of [
+            ["off", "通常", "一時停止しない（image入力は無視）"],
+            ["pause", "一時停止する",
+             "image入力に1段階目の画像をつないで実行すると、ここで止まって画像が描画レイヤーに入る"],
+            ["resume", "編集済みで再開",
+             "再実行すると編集済みの描画レイヤーが出力され、2段階目へ進む"],
+        ]) {
+            const b = el("button", "pc-btn", label);
+            b.title = title;
+            b.addEventListener("click", () => this.setPauseMode(mode));
+            this.pauseBtns[mode] = b;
+            row0.appendChild(b);
+        }
+        this.importPauseBtn = el("button", "pc-btn", "停止画像を取り込む");
+        this.importPauseBtn.title =
+            "一時停止で受け取った1段階目の画像を描画レイヤーへ取り込む" +
+            "（自動取り込みを取りこぼしたとき用）";
+        row0.appendChild(this.importPauseBtn);
+        root.appendChild(row0);
+        this.banner = el("div", "pc-banner",
+            "⏸ 一時停止中：1段階目の画像を取り込みました。編集して再実行すると2段階目へ進みます");
+        root.appendChild(this.banner);
 
         // row 1: tools + brush
         const row1 = el("div", "pc-row");
@@ -269,6 +305,12 @@ class PaintCanvasUI {
         this.opacityInput.addEventListener("input", () => {
             this.brushOpacity = Number(this.opacityInput.value) / 100;
         });
+        this.importPauseBtn.addEventListener("click", () => {
+            this.loadPauseImage({
+                filename: `paintcanvas_pause_${this.node.id}.png`,
+                subfolder: "", type: "temp",
+            });
+        });
         this.uploadBtn.addEventListener("click", () => this.fileInput.click());
         this.fileInput.addEventListener("change", () => {
             const f = this.fileInput.files?.[0];
@@ -409,20 +451,26 @@ class PaintCanvasUI {
         const chrome = this.root.offsetHeight - this.canvasWrap.offsetHeight;
         if (chrome > 40 && Math.abs(chrome - this.measuredChromeH) > 2) {
             this.measuredChromeH = chrome;
-            const node = this.node;
-            if (node?.size) {
-                const target = node.computeSize();
-                if (Math.abs(target[1] - node.size[1]) > 2) {
-                    node.setSize([node.size[0], target[1]]);
-                }
-            }
+            this.refitNodeHeight();
         }
         this.render();
     }
 
     refitNodeHeight() {
         const node = this.node;
-        if (node?.size) node.setSize([node.size[0], node.computeSize()[1]]);
+        if (node?.size) {
+            // node.computeSize() prices the DOM widget at the node's
+            // minimum width, not its actual width, so derive the
+            // title/socket chrome from it and price the canvas at
+            // the real width.  (Otherwise wide-aspect canvases
+            // overflow the node frame.)
+            const cs = node.computeSize();
+            const chrome = cs[1] - this.totalHeight(cs[0]);
+            const target = this.totalHeight(node.size[0]) + chrome;
+            if (Math.abs(target - node.size[1]) > 2) {
+                node.setSize([node.size[0], target]);
+            }
+        }
         this.layout();
     }
 
@@ -588,6 +636,10 @@ class PaintCanvasUI {
             this.bgTransparent.checked = false;
             this.bgColorInput.value = this.bg;
         }
+        for (const [mode, btn] of Object.entries(this.pauseBtns)) {
+            btn.classList.toggle("pc-active", mode === this.pauseMode);
+        }
+        this.banner.classList.toggle("pc-show", this.paused);
         this.undoBtn.disabled = this.undoStack.length === 0;
         this.redoBtn.disabled = this.redoStack.length === 0;
         this.canvas.style.cursor =
@@ -610,6 +662,7 @@ class PaintCanvasUI {
             canvas: { w: this.canvasW, h: this.canvasH },
             selection: { ...this.selection },
             bg: this.bg,
+            pause_mode: this.pauseMode,
             paint: this.paintDataUrl,
             underlay: u ? {
                 source: u.source,
@@ -646,6 +699,9 @@ class PaintCanvasUI {
                 w: sel.w ?? this.canvasW, h: sel.h ?? this.canvasH,
             });
             this.bg = typeof state.bg === "string" ? state.bg : "#ffffff";
+            this.pauseMode = ["off", "pause", "resume"].includes(state.pause_mode)
+                ? state.pause_mode : "pause";
+            this.paused = false;
             this.paintDataUrl = state.paint || null;
 
             this.paintCanvas.width = this.canvasW;
@@ -833,7 +889,62 @@ class PaintCanvasUI {
         this.refitNodeHeight();
     }
 
+    setPauseMode(mode) {
+        this.pauseMode = mode;
+        if (mode !== "resume") this.paused = false;
+        this.syncControls();
+        this.serialize();
+    }
+
+    async loadPauseImage(preview) {
+        // Pull the stage-1 image the backend stopped with into the
+        // paint layer (output side, unlike the underlay), then arm
+        // resume so the next queue flows into stage 2.
+        try {
+            const resp = await api.fetchApi(
+                `/view?${new URLSearchParams({
+                    filename: preview.filename,
+                    subfolder: preview.subfolder || "",
+                    type: preview.type || "temp",
+                    rand: String(Date.now()),
+                }).toString()}`);
+            if (!resp.ok) throw new Error(`view ${resp.status}`);
+            const blob = await resp.blob();
+            const file = new File([blob], preview.filename,
+                { type: blob.type || "image/png" });
+            await this.loadPaintImageFile(file, "canvas");
+            this.paused = true;
+            this.pauseMode = "resume";
+            this.syncControls();
+            this.serialize();
+            return true;
+        } catch (e) {
+            console.warn("[PaintCanvas] pause image load failed", e);
+            this.status.textContent =
+                "一時停止画像が見つかりません（先に「一時停止する」で実行してください）";
+            return false;
+        }
+    }
+
+    async onPauseEvent(detail) {
+        if (!detail?.image) return;
+        const ok = await this.loadPauseImage(detail.image);
+        if (!ok) return;
+        try {
+            app.canvas?.selectNode?.(this.node);
+            app.canvas?.centerOnNode?.(this.node);
+        } catch { /* cosmetic only */ }
+    }
+
     onExecuted(message) {
+        if (message?.pause_resumed) {
+            // Edited image flowed into stage 2; arm the pause again
+            // so the next fresh run stops here.
+            this.paused = false;
+            this.pauseMode = "pause";
+            this.syncControls();
+            this.serialize();
+        }
         const preview = message?.underlay_preview?.[0];
         if (!preview) return;
         const sameSource = this.underlay?.source?.kind === "input" &&
@@ -1329,6 +1440,16 @@ function setupNode(node) {
 
 app.registerExtension({
     name: "ComfyUI.PaintCanvas",
+    async setup() {
+        api.addEventListener("paintcanvas_pause", (e) => {
+            const detail = e.detail || {};
+            const graph = app.graph;
+            const node = graph?.getNodeById?.(Number(detail.node_id)) ||
+                graph?._nodes?.find(
+                    (n) => String(n.id) === String(detail.node_id));
+            node?.paintCanvasUI?.onPauseEvent(detail);
+        });
+    },
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== NODE_NAME) return;
         const onNodeCreated = nodeType.prototype.onNodeCreated;

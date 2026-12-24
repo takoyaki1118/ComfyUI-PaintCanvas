@@ -13,8 +13,16 @@ State JSON (produced by web/js/paintCanvas.js, stored in the node's
       "selection": {"x": 0, "y": 0, "w": 1024, "h": 1024},
       "bg": "#ffffff" | "transparent",
       "paint": "data:image/png;base64,...." | null,
-      "underlay": {...} | null        # display only, never read here
+      "underlay": {...} | null,       # display only, never read here
+      "pause_mode": "off" | "pause" | "resume"
     }
+
+Checkpoint pause (two-stage generation): with an IMAGE connected to
+the node's `image` input and pause_mode="pause", execution stops at
+this node (interrupt) after handing the incoming image to the
+frontend, which loads it into the paint layer and flips the mode to
+"resume".  The user edits, queues again, and the edited paint layer
+is output downstream instead of the incoming image.
 
 The underlay is a frontend-only reference layer.  Nothing in this
 module ever looks at it, which is what guarantees "only what was
@@ -139,3 +147,17 @@ def render_output(state):
     mask = alpha[:, :, 0]
     return np.ascontiguousarray(image, dtype=np.float32), \
         np.ascontiguousarray(mask, dtype=np.float32)
+
+
+PAUSE_MODES = ("off", "pause", "resume")
+
+
+def pause_mode(state):
+    """Checkpoint-pause mode from state; "pause" when unset/invalid.
+
+    Defaulting to "pause" means simply connecting an IMAGE to the
+    node's `image` input gives the stop-edit-resume behaviour; with
+    nothing connected the mode has no effect.
+    """
+    mode = state.get("pause_mode")
+    return mode if mode in PAUSE_MODES else "pause"

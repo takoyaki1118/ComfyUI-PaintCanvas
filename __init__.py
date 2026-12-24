@@ -7,6 +7,9 @@ A single node with a simple paint canvas:
   * a rectangular selection that defines the output region
   * IMAGE (painted layer over the chosen background) + MASK
     (painted alpha) outputs
+  * a checkpoint pause for two-stage generation: connect stage 1
+    to the `image` input, execution stops here for editing, and
+    the next queue sends the edited layer into stage 2
 """
 
 from .nodes import PaintCanvas
